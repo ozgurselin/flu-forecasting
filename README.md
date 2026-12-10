@@ -17,7 +17,7 @@ illness (ILI) using classical time series methods in R.
 
 **Live dashboard:** [http://selin-ozgur.shinyapps.io/flu_dashboard]
 
-![Dashboard] (app_screenshot.png)
+![Dashboard](app_screenshot.png)
 ## What's inside
 
 - **Data:** CDC ILINet national weighted ILI, the weekly percentage of doctor
