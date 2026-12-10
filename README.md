@@ -4,7 +4,7 @@
 An analysis and interactive dashboard that forecasts weekly US influenza-like
 illness (ILI) using classical time series methods in R.
 
-**Live dashboard:** [http://selin-ozgur.shinyapps.io/flu_dashboard]
+**Live dashboard:** [selin-ozgur.shinyapps.io/flu_dashboard](https://selin-ozgur.shinyapps.io/flu_dashboard)
 
 ![Dashboard](app_screenshot.png)
 ## What's inside
@@ -63,4 +63,4 @@ a few minutes because of the rolling backtest.
 
 ## Author
 
-[Selin Ozgur, PhD], [December 2026]
+Selin Ozgur, PhD, www.linkedin.com/in/selin-ozgur-phd,  December 2026
