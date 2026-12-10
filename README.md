@@ -1,14 +1,3 @@
----
-title: "README"
-author: "Selin Ozgur"
-date: "2026-12-10"
-output: html_document
----
-
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE)
-```
-
 
 # Forecasting US Flu Activity with Classical Time Series Models
 
