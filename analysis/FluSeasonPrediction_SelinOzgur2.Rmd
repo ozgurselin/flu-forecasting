@@ -1,0 +1,328 @@
+---
+title: "FinalProject_SelinOzgur"
+author: "Selin Ozgur"
+date: "2026-12-08"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# FORECASTING THE FLU SEASON
+
+Selin Ozgur 
+
+This script forecasts the flu season in the United States using CDC data. 
+Data source: https://gis.cdc.gov/grasp/fluview/main.html
+Delphi Epidata API documentation: https://cmu-delphi.github.io/delphi-epidata/api/fluview.html
+
+CDC'S ILInet tracks weekly outpatient doctor visits for influenza-like illness (ILI) across the United stated. ILI positive patients have a fever of 100 F/ 37.8 C or higher plus a cough and/or sore throat, without a known cause other than flu. This dataset is symptom based and the results of the illnesses are not confirmed by lab testing. 
+
+Some of the important varibles:
+wili= weighted percent influenza like illness (weighted by state population)
+ili= percent influenza like illness
+num_patients= total number of patients
+lag= number of weeks between epiweek and issue
+region=region identifier 
+epiweek= epiweek for which data is valid 
+
+This dataset goes back as early as 2003. The dependent variable is 'wili' for this project. 
+
+
+
+Load data from CDC 
+```{r}
+#install.packages("epidatr")
+library(epidatr); library(dplyr); library(tsibble); library(feasts)
+library(ggplot2); library(lubridate); library(fable)
+
+ili <- pub_fluview(regions = "nat",
+                   epiweeks = epirange(200340, 202650))
+
+ili_ts <- ili |>
+  transmute(week = yearweek(epiweek, week_start = 7), wili = wili) |> #need to make sure weeks start on Sunday not monday 
+  as_tsibble(index = week)
+
+```
+There are two datasets. ili and ili_ts,ili has 16 variables whereas ili_ts only has week and wili (weighted percent)
+
+Basic EDA 
+```{r}
+summary(ili_ts$wili)
+has_gaps(ili_ts)      # should say FALSE
+range(ili_ts$week)
+colSums(is.na(ili))      # NAs per column in the raw data
+colSums(is.na(ili_ts))   # should be 0 for week and wili
+```
+ili, wili and ili_ts have no null values. The only null values are in the age related categories. 
+CDC Weeks start on sunday but yearweek() defaults to Monday,labels arlready adjusted. 
+
+
+
+```{r}
+autoplot(ili_ts, wili) + labs(y = "Weighted ILI (%)", x = NULL)
+```
+When we plot in the entire time series data we see many peaks actoss the years. 
+Look at the seasonal patterns
+
+```{r}
+ili_season <- ili_ts |>
+  as_tibble() |>
+  mutate(
+    yr = epiyear(as.Date(week)),
+    wk = epiweek(as.Date(week)),
+    season = ifelse(wk >= 40, paste0(yr, "-", yr + 1), paste0(yr - 1, "-", yr)),
+    season_week = ifelse(wk >= 40, wk - 39, wk + 13)
+  )
+
+ggplot(ili_season, aes(season_week, wili, group = season, colour = season)) +
+  geom_line(alpha = 0.7) +
+  labs(x = "Week of season (1 = early Oct)", y = "Weighted ILI (%)") +
+  theme(legend.position = "right")
+```
+This plot starts at CDC week 40: season_week renumbers the weeks so week 40 becomes 1, week 52 becomes 13, and January's week 1 becomes 14. That gives every season the same October-to-September x-axis.
+
+Most flu infections are happening around the same time of the year (between weeks 12-22). There are a few outlying years such as 
+spring 2009 where the wave shows up at the end of 2008-09, and 2009-10 peaked unusually early. 2019-2020 has a second peak on week 25 which is probably covid and not flu. 
+
+autocorrelation
+```{r}
+ili_ts |> ACF(wili, lag_max = 104) |> autoplot()
+```
+
+flu follows a yearly rhythm that repeats. The bump at 52 is only about 0.5, so the rhythm is reliable but each year differs in how high and when it peaks. Our models need to capture both the short-term momentum and this yearly cycle.
+
+
+Split the series into pieces to look a the trend (yearly)
+
+```{r}
+ili_ts |>
+  model(STL(wili ~ season(period = 52), robust = TRUE)) |>
+  components() |> autoplot()
+```
+
+Trend slowly increased up until covid with a very pronounced increase during convid which is due to counting both diseases together. Trend has been going down since 2022. Season_52 shows that things a seasonal, winter peaks and summer lows. Remainder has the noise. We can see the covid noise, there are also spikes in 2009 and a dip in 2020-2021 
+
+Set up train and test data:
+
+
+Week 40 marks the start of the flu season based on CDC's guidelines. 2009 has a big outlier so we'll satrt including data from 2010 forward. We'll test the 2025-2026 season and use the 2026-2027 season for 'live' forecasting dashboard. 
+```{r}
+train <- ili_ts |> filter(week >= yearweek("2010 W40", week_start = 7),
+                          week <  yearweek("2025 W40", week_start = 7))
+test  <- ili_ts |> filter(week >= yearweek("2025 W40", week_start = 7),
+                          week <  yearweek("2026 W40", week_start = 7))
+
+range(train$week); range(test$week)   # quick check
+```
+```{r}
+h <- nrow(test)  
+```
+
+Seasonal naive model (benchmark)
+```{r}
+fit_snaive <- train |> model(snaive = SNAIVE(log(wili) ~ lag(52)))
+fc_snaive  <- fit_snaive |> forecast(h = h)
+
+fc_snaive |> autoplot(test) + labs(y = "Weighted ILI (%)", title = "Seasonal naive")
+accuracy(fc_snaive, test)
+```
+The benchmark model forecasts by using the same value from last year. More sophisticated models need to perform better than this one or they are not useful.  
+
+STL+ETS
+```{r}
+fit_stl_ets <- train |>
+  model(stl_ets = decomposition_model(
+    STL(log(wili) ~ season(period = 52), robust = TRUE),
+    ETS(season_adjust ~ season("N"))))
+fc_stl_ets <- fit_stl_ets |> forecast(h = h)
+
+fc_stl_ets |> autoplot(test) + labs(y = "Weighted ILI (%)", title = "STL + ETS")
+accuracy(fc_stl_ets, test)
+```
+This model removes the yearly seasonal shape and does exponential smoothing, using a weighted average where recent weeks count more than the older ones. Then it adds the seasonal shape back. This model assumes the seasonal shape is fixed so it doesn't do as wekk if the peak moves. 
+
+ARIMA with fourier 
+```{r}
+fit_arima_f <- train |>
+  model(arima_f = ARIMA(log(wili) ~ fourier(period = 52, K = 5) + PDQ(0, 0, 0)))
+fc_arima_f <- fit_arima_f |> forecast(h = h)
+
+report(fit_arima_f)   # shows the ARIMA order it chose
+fc_arima_f |> autoplot(test) + labs(y = "Weighted ILI (%)", title = "ARIMA + Fourier")
+accuracy(fc_arima_f, test)
+```
+This model has fourier terms which give the model some calendar knowledge. The ARIMA part uses the recent weeks' values and error to predict the next ones. We get a more smooth curve and it underestimates the peaks.    
+
+
+compare all three
+```{r}
+fc_all <- bind_rows(fc_snaive, fc_stl_ets, fc_arima_f)
+fc_all |> autoplot(test, level = NULL) + labs(y = "Weighted ILI (%)")
+accuracy(fc_all, test) |> arrange(RMSE)
+
+```
+When we look at the RMSE/MAE alone it looks like ARIMA performs the best, however if we compare the actual plots of the models we see that the ARIMA misses all the major peaks. Flu forecasting aims to predict these peaks as much as possible so a model that smooths them out isn't very helpful. Predicting when the peak is and how big it will be would be a lot more useful to public health professionals. 
+
+The benchmark model copies last year's second peak after the first real peak but it captures the first peak the best. STL+ETS is also predicting that non existent second peak. 
+
+
+```{r}
+accuracy(fc_all, bind_rows(train, test)) |> arrange(RMSE)
+```
+
+
+It's probably a better idea to do a rolling forecast instead. We are more interested in capturing the peaks more than an average model. 
+
+Rolling 1–4 week ahead forecasts: each week, the model adds the newest real week to its data and re-forecasts the next 1–4 weeks.
+
+set up the moving windows
+```{r}
+full <- bind_rows(train, test)
+
+roll <- full |>
+  stretch_tsibble(.init = nrow(train), .step = 1)
+```
+
+
+fit the same models on every window 
+```{r, cache=TRUE}
+fit_roll <- roll |>
+  model(
+    snaive  = SNAIVE(log(wili) ~ lag(52)),
+    stl_ets = decomposition_model(
+                STL(log(wili) ~ season(period = 52), robust = TRUE),
+                ETS(season_adjust ~ season("N"))),
+    arima_f = ARIMA(log(wili) ~ fourier(period = 52, K = 5) + PDQ(0, 0, 0))
+  )
+```
+
+
+forecast 1-4 weeks ahead from each window 
+```{r, cache=TRUE}
+fc_roll <- fit_roll |>
+  forecast(h = 4) |>
+  group_by(.id, .model) |>
+  mutate(h = row_number()) |>
+  ungroup() |>
+  as_fable(response = "wili", distribution = wili)
+```
+
+accuracy by model and horizon
+```{r}
+accuracy(fc_roll, full, by = c("h", ".model")) |>
+  select(h, .model, RMSE, MAE, MAPE) |>
+  arrange(h, RMSE)
+```
+This is a big improvement to the previous models. Updating the models weekly gives us the best results. ARIMA and STL+ETS are both pretty accurate are are doing 3-4 times better than the benchmark model when looking 1-2 weeks ahead. 
+
+plot 1 week and 4 week ahead forecasts against the actual values 
+```{r}
+fc_roll |>
+  as_tibble() |>
+  ggplot(aes(week, .mean, colour = .model)) +
+  geom_line() +
+  geom_line(data = test, aes(week, wili), colour = "black", inherit.aes = FALSE) +
+  facet_wrap(~ h, labeller = label_both) +
+  labs(y = "Weighted ILI (%)", title = "Rolling forecasts vs actual (black)")
+```
+The models predict the best 1 week ahead and the accuracy goes down with each extra week. RMSE is about twice MAE for every model , meaning that most weeks are close but a few weeks have big misses. At weeks 3 and 4 the naive model starts doing better again. 
+
+Overall these models are reliable 1-2 weeks ahead but they lag if there are sudden peaks and lose their advantage by 3-4 weeks. Moreover, another weakness is these models are late on the way up and overshoot on the way down. They predict the peaks a little later than the actual dates. 
+Seasonal naive is better only at 4 weeks, and only on RMSE. ARIMA still wins on MAE. 
+
+An outbreak can't go on forever and it runs of out people to infect so it may be useful to add a damped trend because at this time the models can't predict when an epidemic is about to run out of susceptible people or reach heard immunity, 
+
+Damped trend STL + ETS (rolling)
+```{r, cache=TRUE}
+fit_damped <- roll |>
+  model(stl_ets_damped = decomposition_model(
+    STL(log(wili) ~ season(period = 52), robust = TRUE),
+    ETS(season_adjust ~ error("A") + trend("Ad") + season("N"))))
+
+fc_damped <- fit_damped |>
+  forecast(h = 4) |>
+  group_by(.id, .model) |> mutate(h = row_number()) |> ungroup() |>
+  as_fable(response = "wili", distribution = wili)
+```
+
+We can also combine different models and average them out. Both ARIMA and STL+ETS overshoot after the peak. The benchmark model is predicting another peak that doesn't exist because that's what happened last year so we won't include that in the average. 
+
+
+```{r}
+
+pts <- bind_rows(fc_roll, fc_damped) |>
+  as_tibble() |>
+  select(.id, .model, week, h, .mean)
+# ensemble WITHOUT seasonal naive
+ens <- pts |>
+  filter(.model %in% c("arima_f", "stl_ets_damped", "stl_ets")) |>
+  group_by(.id, week, h) |>
+  summarise(.mean = mean(.mean), .groups = "drop") |>
+  mutate(.model = "ensemble")
+
+pts_all <- bind_rows(pts, ens)
+
+#scores
+pts_all |>
+  inner_join(as_tibble(test), by = "week") |>
+  group_by(h, .model) |>
+  summarise(RMSE = sqrt(mean((wili - .mean)^2)),
+            MAE  = mean(abs(wili - .mean)),
+            MAPE = mean(abs((wili - .mean) / wili)) * 100,
+            .groups = "drop") |>
+  arrange(h, RMSE) |>
+  print(n = Inf)
+
+# Plot: show the ensemble against the actual values
+pts_all |>
+  filter(.model %in% c("arima_f", "stl_ets_damped", "ensemble")) |>
+  ggplot(aes(week, .mean, colour = .model)) +
+  geom_line() +
+  geom_line(data = test, aes(week, wili), colour = "black", inherit.aes = FALSE) +
+  facet_wrap(~ h, labeller = label_both) +
+  labs(y = "Weighted ILI (%)", title = "Damped + ensemble vs actual (black)")
+```
+Overall, damping did not improve our results too much, there was only a szlight decrease in MAE (RMSE 0.498 vs 0.498).The ensemble model wins only at 1-2 weeks and not by much, it is much worse than ARIMA at 3-4 weeks.The most consistent model of all is still the ARIMA fourier, it comes second to the ensemble model in week 1 (RMSE 0.458 vs 0.483) and is the most consistent model at 3-4 weeks. Seasonal naive wins RMSE at 4 weeks but has a much worse MAE (0.76 vs 0.59). RMSE heavily punishes ARIMA's few big misses around the peak, while seasonal naive is moderately wrong every week. 
+
+
+The next step is to come up with an interactive dashboard app where we forecast the 2026-2027 season using the all of the modes we described here. 
+
+create another script for the app called app.R
+
+Fit,train and Save for future forecasting for the 2026-2027 season 
+```{r}
+fit_future <- ili_ts |>
+  filter(week >= yearweek("2010 W40", week_start = 7)) |>
+  model(
+    stl_ets_damped = decomposition_model(
+      STL(log(wili) ~ season(period = 52), robust = TRUE),
+      ETS(season_adjust ~ error("A") + trend("Ad") + season("N"))),
+    arima_f = ARIMA(log(wili) ~ fourier(period = 52, K = 5) + PDQ(0, 0, 0))
+  )
+
+fc_future <- fit_future |>
+  forecast(h = 12) |>
+  mutate(lo80 = quantile(wili, 0.10),
+         hi80 = quantile(wili, 0.90)) |>
+  as_tibble() |>
+  select(.model, week, .mean, lo80, hi80)
+
+ens_future <- fc_future |>
+  group_by(week) |>
+  summarise(.mean = mean(.mean), lo80 = NA_real_, hi80 = NA_real_) |>
+  mutate(.model = "ensemble")
+
+fc_future <- bind_rows(fc_future, ens_future)
+```
+
+
+save all the analysis in a more organized way
+```{r}
+library(here)
+saveRDS(ili_ts,    here("app", "data", "ili_ts.rds"))
+saveRDS(pts_all,   here("app", "data", "pts_all.rds"))
+saveRDS(fc_future, here("app", "data", "fc_future.rds"))
+```
+
